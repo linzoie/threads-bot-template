@@ -47,21 +47,21 @@ def main():
         1, 6,
         "Threads App ID",
         "從 Meta Dashboard → 使用案例 → 設定 → 「Threads 應用程式編號」",
-        "1307654111459229",
+        "123456789012345",
     )
 
     app_secret = ask(
         2, 6,
         "Threads App Secret",
         "同一頁的「Threads 應用程式密鑰」，點「顯示」之後複製貼上",
-        "9a958ebdb9e3683b1c50dfe6c5529456",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     )
 
     user_id = ask(
         3, 6,
         "Threads User ID（17 位數字）",
         "PowerShell 換 token 時看到的 user_id（也可以用 verify.bat 驗證後從輸出複製）",
-        "27545236108397861",
+        "12345678901234567",
     )
 
     username = ask(
