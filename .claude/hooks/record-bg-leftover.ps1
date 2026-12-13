@@ -23,7 +23,8 @@
 #   SubagentStop：即時記錄子代理自己留下的背景工作，但忽略 type 恰為 workflow、monitor 的項目
 #     （workflow 是父 workflow 自己、monitor 是監看，都不是子代理留下的程序）。shell、subagent
 #     （背景 Agent 的 type，§9.2）、agent、缺 type、type 非字串、大小寫變體一律照記（寧可多記）。
-#     欄位缺時的逐字稿備援維持原樣。
+#     欄位缺時的逐字稿備援維持原樣。例外（2026-12-12 提案 B）：agent_type 空白且 agent_transcript_path
+#     是本機路徑但檔不存在＝harness 內部子代理，整筆略過、只寫 GovLog skip-untyped-no-transcript。
 #   Stop（主迴圈）：**不寫遺留檔**。每回合把非終態背景工作寫成每 session 一個覆寫式快照檔
 #     bg-snapshot-<安全化 sid>.json（空陣列也要寫，否則舊快照會讓 SessionEnd 誤報）。
 #     欄位缺＝判不了：丟棄該 session 的舊快照（過期快照不得被拿去升級）並寫 UNDETERMINED
@@ -242,7 +243,7 @@ function Write-Undetermined([string]$reason) {
             reason     = $reason
         }
         [void](Add-JsonLine (Join-Path $script:StateDir 'bg-leftovers-undetermined.jsonl') $row)
-        Write-GovLog 'record-bg-leftover' 'undetermined' ("reason=$reason; event=$($script:EvtName)")
+        Write-GovLog 'record-bg-leftover' 'undetermined' ("reason=$reason; event=$(Get-SafeToken $script:EvtName)")
     } catch { }
 }
 
@@ -418,20 +419,30 @@ function Invoke-StopSnapshot($data) {
     } catch { Write-Undetermined 'snapshot-write-failed' }
 }
 
+# 2026-12-04（prompt 2 Q3，pending 2026-12-03【L2】提案 C）：SessionEnd 有沒有跑、在哪一步返回，以前分不出來
+# （第 453 行 fresh 為 0 時直接 return、不寫日誌）。只加日誌、不改判定；只記狀態代號與計數，不記任何值。
+# 2026-12-04 驗證腿 should 2：reason／evt 是輸入值，只收白名單形狀（harness 的列舉字串），其他一律記 other，不寫原文。
+function Get-SafeToken([string]$v) { if ($v -cmatch '^[A-Za-z_]{1,40}$') { return $v }; if ([string]::IsNullOrEmpty($v)) { return 'none' }; return 'other' }
+function Write-EndEnter([string]$reason, [string]$snapState, [string]$n) {
+    Write-GovLog 'record-bg-leftover' 'sessionend-enter' ("reason=$(Get-SafeToken $reason); snapshot=$snapState; snapshotTasks=$n")
+}
+
 function Invoke-SessionEnd($data) {
     $reason = Format-OneLine "$($data.reason)" 40
     $path = Get-SnapshotPath
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Write-Undetermined 'snapshot-missing'; return }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { Write-EndEnter $reason 'missing' 'na'; Write-Undetermined 'snapshot-missing'; return }
     $snap = $null
-    try { $snap = ([IO.File]::ReadAllText($path, $script:Utf8NoBom) | ConvertFrom-Json) } catch { Write-Undetermined 'snapshot-unparsable'; return }
+    try { $snap = ([IO.File]::ReadAllText($path, $script:Utf8NoBom) | ConvertFrom-Json) } catch { Write-EndEnter $reason 'unparsable' 'na'; Write-Undetermined 'snapshot-unparsable'; return }
     $tprop = $null
     if ($snap -is [System.Management.Automation.PSCustomObject]) { $tprop = $snap.PSObject.Properties['tasks'] }
-    if ($null -eq $tprop -or -not ($tprop.Value -is [array])) { Write-Undetermined 'snapshot-unparsable'; return }
+    if ($null -eq $tprop -or -not ($tprop.Value -is [array])) { Write-EndEnter $reason 'unparsable' 'na'; Write-Undetermined 'snapshot-unparsable'; return }
     if ("$($snap.session_id)" -ne $script:SessionId) {
         # 別的 session 的快照（安全化檔名撞名）：與本 session 無關，不升級、不算判不了
+        Write-EndEnter $reason 'mismatch' 'na'
         Write-GovLog 'record-bg-leftover' 'skip' 'snapshot-session-mismatch'
         return
     }
+    Write-EndEnter $reason 'ok' "$(@($tprop.Value).Count)"
     $up = New-Object System.Collections.Generic.List[object]
     foreach ($t in @($tprop.Value)) {
         if ($null -eq $t -or $t -isnot [System.Management.Automation.PSCustomObject]) { continue }
@@ -443,14 +454,14 @@ function Invoke-SessionEnd($data) {
                 command = (Format-OneLine (Hide-Secrets "$($t.command)") 200)
             })
     }
-    if ($up.Count -eq 0) { return }
+    if ($up.Count -eq 0) { Write-GovLog 'record-bg-leftover' 'skip-empty' 'up=0'; return }
 
     $watchOnly = ($reason -ieq 'clear' -or $reason -ieq 'resume')
     $leaf = if ($watchOnly) { 'bg-leftovers-watch.jsonl' } else { 'bg-leftovers.jsonl' }
     $file = Join-Path $script:StateDir $leaf
     $seen = Get-RecordedIds $file $script:SessionId
     $fresh = @($up.ToArray() | Where-Object { -not $seen.ContainsKey("$($_.id)") })
-    if ($fresh.Count -eq 0) { return }
+    if ($fresh.Count -eq 0) { Write-GovLog 'record-bg-leftover' 'skip-dedup' ("up=$($up.Count)"); return }
     $row = [ordered]@{
         ts              = (Get-Date).ToUniversalTime().ToString('o')
         session_id      = $script:SessionId
@@ -463,7 +474,7 @@ function Invoke-SessionEnd($data) {
         source          = 'snapshot'
     }
     if (-not (Add-JsonLine $file $row)) { Write-Undetermined 'state-file-write-failed'; return }
-    Write-GovLog 'record-bg-leftover' $(if ($watchOnly) { 'watch' } else { 'record' }) ("event=$($script:EvtName); source=snapshot; reason=$reason; n=$($fresh.Count)")
+    Write-GovLog 'record-bg-leftover' $(if ($watchOnly) { 'watch' } else { 'record' }) ("event=$(Get-SafeToken $script:EvtName); source=snapshot; reason=$(Get-SafeToken $reason); n=$($fresh.Count)")
     if ($watchOnly) { return }
     $ids = (@($fresh | ForEach-Object { $_.id }) -join ',')
     if ($ids.Length -gt 120) { $ids = $ids.Substring(0, 120) }
@@ -494,6 +505,39 @@ function Invoke-Main {
     if ($evt -eq 'Stop') { Invoke-StopSnapshot $data; return }
 
     # ── 以下＝SubagentStop（含 hook_event_name 缺漏的舊行為）──
+    # 2026-12-04（prompt 2 Q3）：記錄輸入的頂層鍵名與幾個布林／計數，給 pending 2026-12-03【L2】提案 (A)／(B) 實測用
+    # （W8：回合結束後 3–5 秒出現「無逐字稿、無類型」的子代理 SubagentStop）。**只記鍵名、狀態代號與計數，不記任何值**：
+    # 鍵名只收「小寫字母開頭、只含小寫字母與底線、40 字內」（harness 的鍵都是這種形狀），其他形狀的鍵只計數 otherKeys，
+    # 避免鍵名本身夾帶金鑰（鍵名可由輸入控制）。agent_transcript_path 只對本機磁碟路徑做存在檢查（不碰 UNC／網路路徑）。
+    $atpState = 'unknown'
+    $bgCount = 'unknown'
+    try {
+        $allKeys = @($data.PSObject.Properties | ForEach-Object { "$($_.Name)" })
+        $safeKeys = @($allKeys | Where-Object { $_ -cmatch '^[a-z][a-z_]{0,39}$' } | Sort-Object -Unique)
+        $otherKeys = @($allKeys | Where-Object { $_ -cnotmatch '^[a-z][a-z_]{0,39}$' }).Count
+        if ($safeKeys.Count -gt 40) { $safeKeys = $safeKeys[0..39] }
+        $atpProp = $data.PSObject.Properties['agent_transcript_path']
+        $atpVal = if ($null -ne $atpProp) { "$($atpProp.Value)" } else { '' }
+        $atpState = 'none'
+        if (-not [string]::IsNullOrWhiteSpace($atpVal)) {
+            if ($atpVal -match '^[A-Za-z]:[\\/]') { $atpState = if (Test-Path -LiteralPath $atpVal -PathType Leaf) { 'exists' } else { 'missing' } }
+            else { $atpState = 'nonlocal' }
+        }
+        $tpState = if ([string]::IsNullOrWhiteSpace("$($data.transcript_path)")) { 'none' } else { 'set' }
+        $btProp = $data.PSObject.Properties['background_tasks']
+        $bgCount = if ($null -eq $btProp) { 'none' } elseif ($btProp.Value -is [array]) { "$(@($btProp.Value).Count)" } else { 'notarray' }
+        $atState = if ([string]::IsNullOrWhiteSpace($script:AgentType)) { 'empty' } else { 'set' }
+        Write-GovLog 'record-bg-leftover' 'subagent-keys' ("evt=$(Get-SafeToken $script:EvtName); keys=$($safeKeys -join ','); otherKeys=$otherKeys; agentType=$atState; agentTranscriptPath=$atpState; transcriptPath=$tpState; bgCount=$bgCount")
+    } catch { }
+    # 2026-12-12（pending 2026-12-03【L2】提案 (B)，session ce8526a1）：agent_type 空白＋agent_transcript_path 是本機路徑但檔案不存在
+    # ＝harness 每回合結束後的內部子代理（W8），它的 background_tasks 是主迴圈的工作，照收會變成假遺留提醒。
+    # 一手依據：12-05 起 code/ 根 SubagentStop 1,030 次，agent_type 空 570 次全為 missing、有類型 460 次全為 exists（零重疊）。
+    # 只略過這一格（缺欄、非本機路徑、檔存在、有類型都照舊）；主迴圈真遺留仍由 Stop 快照＋SessionEnd 比對負責。
+    # 殘餘：harness 日後讓內部子代理帶類型或逐字稿時會再誤記（subagent-keys 日誌可看出）。GovLog 只記代號，不記路徑。
+    if ([string]::IsNullOrWhiteSpace($script:AgentType) -and $atpState -eq 'missing') {
+        Write-GovLog 'record-bg-leftover' 'skip-untyped-no-transcript' ("evt=$(Get-SafeToken $script:EvtName); bgCount=$bgCount")
+        return
+    }
     # ── last_assistant_message：「已結束／自行結束」類宣稱 ──
     $claimed = $false
     try {
@@ -581,7 +625,7 @@ function Invoke-Main {
     }
     if (-not (Add-JsonLine $file $row)) { Write-Undetermined 'state-file-write-failed'; return }
 
-    Write-GovLog 'record-bg-leftover' 'record' ("event=$($script:EvtName); source=$source; n=$($fresh.Count); claimedFinished=$claimed")
+    Write-GovLog 'record-bg-leftover' 'record' ("event=$(Get-SafeToken $script:EvtName); source=$source; n=$($fresh.Count); claimedFinished=$claimed")
     $ids = (@($fresh | ForEach-Object { $_.id }) -join ',')
     if ($ids.Length -gt 120) { $ids = $ids.Substring(0, 120) }
     [Console]::Error.WriteLine("[bg-leftover] $($fresh.Count) background task(s) still not finished at $($script:EvtName) (ids: $ids). Query the terminal state (PID via two paths) before relaying any finished claim. 背景工作未收尾，轉述前先做終態查詢。")

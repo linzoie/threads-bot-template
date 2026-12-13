@@ -94,6 +94,52 @@ function Get-GuardRxWhy {
     return $Why
 }
 
+# ── MCP 設定檔讀取偵測的程序式輔助（2026-12-03，審查腿第 2 輪 P1／P2／P5）──
+# 把成對引號的**內容**換成等長空白（引號字元本身保留），位置與原字串一一對應：在這份文字上找動詞
+# （引號裡的英文單字不算動詞），再回原字串的同一段找檔名（檔名可以在引號裡）。
+# 雙引號認 `\"` 與反引號跳脫；單引號認 PowerShell 的 `''` 雙寫。沒配對的引號原樣保留。逾時由呼叫端接住。
+# -NoNewlineCross：引號範圍不准跨換行＝等同逐行各自處理（一次正規式完成；逐行呼叫 3000 行要 6 秒）。
+function Get-McpQuoteBlanked {
+    param([string]$Text, [switch]$NoNewlineCross)
+    $rx = if ($NoNewlineCross) { Get-GuardRx ('"(?:[\\`][^\r\n]|[^"\\`\r\n])*"|' + "'(?:''|[^'\r\n])*'") }
+          else { Get-GuardRx ('"(?:[\\`].|[^"\\`])*"|' + "'(?:''|[^'])*'") }
+    return $rx.Replace($Text, [System.Text.RegularExpressions.MatchEvaluator] { param($m) $m.Value.Substring(0, 1) + (' ' * ($m.Length - 2)) + $m.Value.Substring($m.Length - 1) })
+}
+# Blanked 與 Orig 等長、位置對應。回傳 $true＝有讀 MCP 設定檔的形狀；動詞比對超過 500 次回 'timeout'（保守視為命中）。
+#   (b) 動詞（前面是開頭／空白／; & | ( { ` = !）之後、同一段（不跨 ; | &，但 >& 與 &> 是重導向不算分隔）有檔名。
+#   (d) 同一條管線（只以單一 | 串接）裡，檔名出現之後的某一段是「讀管線進來的檔案」的形狀：
+#       `xargs … <動詞>`，或 PowerShell 的 Get-Content／gc／Select-String／sls（管線把檔案物件交過去＝讀內容）。
+#       bash 的 `| head`、`| sort` 讀的是管線文字，不算。
+function Test-McpProcRead {
+    param([string]$Blanked, [string]$Orig, $VerbRx, $NameRx, $ReaderRx)
+    # 前置過濾：整份文字根本沒有檔名就不可能命中（也免得長指令撞到動詞比對上限而誤判成要問）
+    if (-not $NameRx.IsMatch($Orig)) { return $false }
+    $sepRx = Get-GuardRx ';|\|\|?|(?<!>)&&?(?!>)'
+    $sepIdx = New-Object System.Collections.Generic.List[int]
+    $sepVal = New-Object System.Collections.Generic.List[string]
+    foreach ($sm in $sepRx.Matches($Blanked)) { $sepIdx.Add($sm.Index); $sepVal.Add($sm.Value) }
+    $sepIdx.Add($Blanked.Length); $sepVal.Add('')
+    $p = 0; $n = 0
+    foreach ($vm in $VerbRx.Matches($Blanked)) {
+        $n++; if ($n -gt 500) { return 'timeout' }
+        $st = $vm.Index + $vm.Length
+        while ($sepIdx[$p] -lt $st) { $p++ }
+        $en = $sepIdx[$p]
+        if ($en -gt $st -and $NameRx.IsMatch($Orig.Substring($st, $en - $st))) { return $true }   # [mut:mcpcfg-blank]
+    }
+    $segStart = 0; $nameSeen = $false
+    for ($k = 0; $k -lt $sepIdx.Count; $k++) {
+        $segEnd = $sepIdx[$k]
+        $os = $Orig.Substring($segStart, $segEnd - $segStart)
+        $bs = $Blanked.Substring($segStart, $segEnd - $segStart)
+        if ($nameSeen -and $ReaderRx.IsMatch($bs)) { return $true }   # [mut:mcpcfg-pipe]
+        if ($NameRx.IsMatch($os)) { $nameSeen = $true }
+        if ($sepVal[$k] -ne '|') { $nameSeen = $false }
+        $segStart = $segEnd + $sepVal[$k].Length
+    }
+    return $false
+}
+
 function Invoke-GuardRxReplace {
     # 帶逾時的 -replace（不分大小寫）；逾時回傳 $null。
     param([string]$Text, [string]$Pattern, [string]$Replacement)
@@ -1722,6 +1768,78 @@ function Get-GuardVerdictSingleCore {
     if ($hit -and -not (Test-GuardRxExcluded $cmd '\.(pub|example|sample|template)\b')) {
         return @{ decision = 'ask'; why = (Get-GuardRxWhy $hit '讀取私鑰／憑證／機密檔（輸出恐外流）') }
     }
+    # 2026-12-03（待裁決 2026-11-21 L2 條後續 (a)(b)）：MCP 設定檔——桌面版 claude_desktop_config.json、
+    # 使用者層 ~/.claude.json、專案 .mcp.json——的 mcpServers.*.env 常放明文 token（11-21 實例：派工腿讀桌面版設定檔，
+    # NOTION_TOKEN 進了工具輸出）。Read／Grep 工具由 guard-read-secrets 管，這裡管指令：讀檔動詞
+    # （cat／type／bat／less／more／head／tail／Get-Content／gc）、**帶檔名直接搜**的動詞
+    # （grep／egrep／fgrep／rg／Select-String／sls／findstr）、文字處理動詞（jq／yq／sed／awk／nl／od／xxd／strings／
+    # tac／sort／cut／base64／Format-Hex），以及 `python -m json.tool`、`node -p／-e`。
+    # 檔名比對的設計：
+    #   - 桌面版要求名稱後面接到 `.json`（同一個 token 內）→ 只拿 `claude_desktop_config` 當搜尋字串不問；
+    #     `config` 後緊接字母數字（configurator）不中；容忍 `.json.bak-日期` 這類備份尾巴。
+    #   - `.claude.json`／`.mcp.json` 前面不能是字母數字或連字號（`my.claude.json` 不中）、`json` 後不能接字母數字
+    #     （`.mcp.jsonc` 不中）。跳脫過的搜尋樣式 `\.claude\.json` 因為中間夾反斜線而不中。
+    #   - 範本（.example／.sample／.template）的排除只看**緊接在檔名後面**的副檔名（字元限 `[\w.-]`）。
+    #     審查腿第 1 輪（Fable）：原本掃到整個 token 結尾，`.mcp.json,x.example`（PowerShell 路徑陣列）、
+    #     `.mcp.json{,.example}`（bash 大括號）、`.mcp.json\a.example\..`（收合後是本體）都被當範本放行。
+    #   - 審查腿第 2 輪 P12／P13：比照 Read 守門容忍中綴（`.claude.backup.json`、`".mcp (1).json"`，中綴最多 40 字、
+    #     不跨斜線）與 `.json` 後接數字（`.mcp.json2`）；`json` 後接字母（`.mcp.jsonc`）仍不中。
+    # 判定由幾條互補的偵測組成，任一命中就問（都只會多問、不會讓別條放行）：
+    #   (b)＋(d) 程序式（審查腿第 2 輪 P1／P2／P5 改寫，見 Test-McpProcRead）：先把引號**內容**換成等長空白，
+    #       在剩下的文字裡找動詞——前面是開頭、空白、`; & | ( { ` = !` 都算（`$x = Get-Content …`、`if …; then cat`、
+    #       `VAR=1 cat`、`sudo -u x cat`、`! cat` 都收得到），引號裡的英文單字不算（commit 訊息、echo 字串、
+    #       JSON 字面的 "type" 不誤殺）——再回原字串的同一段找檔名；以及管線 `… 檔名 … | … | xargs <動詞>` 與
+    #       `… 檔名 … | ForEach-Object { gc $_ }`。對兩份文字各跑一次：整條（A1 換行轉成的 ` ; ` 之後）、
+    #       以及**逐行各自處理引號**後再串起來（前一行註解的單個撇號不會和下一行的引號配成一對；行尾 `\` 與反引號續行先接回）。
+    #   (c) 殼包裹：`-c`、`/c`、`/k`、`-Command`、`iex`、`Invoke-Expression` 後面那個引號字串的內容，當成一條指令再判一次。
+    #   R1–R4 正規式（第 1 輪版本保留）：對原字串與「引號內 ;&| 換成空白」的版本各比一次。原字串那一份專收
+    #       「引號沒配對、換掉後把好幾段黏成一段」（`echo it's; cat .mcp.json`）。R3 收 find 的 `-exec <動詞>`；
+    #       R4 收引號包住、含空白的執行檔路徑（`& "C:\Program Files\…\cat.exe" 檔名`，程序式那邊引號內容被換掉了看不到）。
+    #   - 動詞後面緊接 `>`（寫檔）或 `<<`（heredoc）不算讀檔；但 `>&2`、`>/dev/stderr` 照算（內容仍進工具輸出）。
+    # 刻意多問（接受的誤殺，測試釘住）：
+    #   - 把檔名本身當搜尋字串（`grep -rn ".mcp.json" docs/`）：分辨不出樣式與檔名。要搜這個字串請寫成 `\.mcp\.json`。
+    #   - heredoc 內文某一行以動詞字開頭、整條指令又出現檔名；R1 原字串那一份會把 commit 訊息裡「; more …」當成動詞。
+    # 線性：各段以分隔字元為界、量詞不巢狀；程序式的動詞比對上限 500 次、正規式由 Test-GuardRx 的逾時接住，都往保守方向。
+    # 誠實邊界：`[IO.File]::ReadAllText`、`python open()` 這類程式內讀檔、變數間接（先把路徑存變數再讀）、
+    # 萬用字元（`.claude.jso?`、`*.json`）、引號或跳脫拆字（`.mcp.js""on`）、先 `cp` 成別名再讀、`git show HEAD:.mcp.json`、
+    # `< 檔名 cat`（重導向寫在動詞前）、`$(< 檔名)`、`tr`／`diff`／`fc` 等清單外動詞、8.3 短檔名都不在射程內。
+    $mcpCfgName = '(?:claude_desktop_config(?![a-z0-9])(?![\w.-]*\.(?:example|sample|template)(?![\w-]))[^''"`;&|,{}<>]{0,60}?\.json' +
+                  '|(?<![\w-])\.(?:claude|mcp)(?![\w.-]*\.(?:example|sample|template)(?![\w-]))(?:[ ._-][^''"`;&|,{}<>\\/]{0,40}?)?\.json(?![a-z]))'
+    $mcpVerb = '(?:cat|type|bat|less|more|head|tail|get-content|gc|grep|egrep|fgrep|rg|select-string|sls|findstr|jq|yq|sed|awk|nl|od|xxd|strings|tac|sort|cut|base64|format-hex|fhx)'
+    $mcpExe = '["'']?(?:[\w.~:$-]*[\\/])*'
+    $mcpR1 = '(?:^|[;&|(`{])\s*(?:(?:sudo|nice|time|env(?:\s+\w+=\S*)*|xargs(?:\s+-\S+)*)\s+)*' + $mcpExe +
+             '(?:' + $mcpVerb + '(?:\.exe)?\b["'']?(?!\s*(?:>(?!\s*&|\s*/dev/std)|<<))|(?:python[0-9.]*|py)(?:\.exe)?\s+-m\s+json\.tool\b|node(?:\.exe)?\s+-(?:[pe]+|-eval|-print)\b)' +
+             '[^;&|]*?' + $mcpCfgName
+    $mcpR2 = '(?:^|[;&|])[^;&|]*?' + $mcpCfgName + '[^;&|]*\|\s*(?:xargs(?:\s+-\S+)*\s+' + $mcpExe + $mcpVerb + '\b|(?:get-content|gc|select-string|sls)\b)'
+    $mcpR3 = '(?:^|[;&|])(?=[^;&|]*\s-exec(?:dir)?\s+' + $mcpExe + $mcpVerb + '\b)(?=[^;&|]*?' + $mcpCfgName + ')'
+    $mcpR4 = '(?:^|[;&|(=])\s*&?\s*["''][^"'']*[\\/]' + $mcpVerb + '(?:\.exe)?["''][^;&|]*?' + $mcpCfgName
+    $cmdQ = $null
+    try { $cmdQ = [regex]::new('"[^"]*"|''[^'']*''', 'None', [TimeSpan]::FromMilliseconds(500)).Replace($cmd, [System.Text.RegularExpressions.MatchEvaluator] { param($m) $m.Value -replace '[;&|]', ' ' }) } catch { $cmdQ = $null }
+    $hitRx = $false
+    if ($null -eq $cmdQ) { $hitRx = 'timeout' } else { foreach ($t in @($cmd, $cmdQ)) { foreach ($r in @($mcpR1, $mcpR2, $mcpR3, $mcpR4)) { $h = Test-GuardRx $t $r; if ($h) { $hitRx = $h; break } }; if ($hitRx) { break } } }
+    # 程序式 (b)＋(d) 與殼包裹 (c)
+    $hitProc = $false; $hitWrap = $false
+    try {
+        $mcpVerbRx = Get-GuardRx ('(?<=^|[\s;&|(`{=!])(?:(?:[\w.~:$-]*[\\/])*' + $mcpVerb + '(?:\.exe)?\b(?!\s*(?:>(?!\s*&|\s*/dev/std)|<<))' +
+                                  '|(?:python[0-9.]*|py)(?:\.exe)?\s+-m\s+json\.tool\b|node(?:\.exe)?\s+-(?:[pe]+|-eval|-print)\b)')
+        $mcpNameRx = Get-GuardRx $mcpCfgName
+        $mcpReaderRx = Get-GuardRx ('(?:^|[\s{(])(?:xargs\b[^;&|]*?(?<=[\s{(])(?:[\w.~:$-]*[\\/])*' + $mcpVerb + '\b|(?:get-content|gc|select-string|sls)\b)')
+        # 第一份：整條（A1 之後）
+        $hitProc = Test-McpProcRead -Blanked (Get-McpQuoteBlanked $cmd) -Orig $cmd -VerbRx $mcpVerbRx -NameRx $mcpNameRx -ReaderRx $mcpReaderRx
+        # 第二份：先接回續行，逐行各自處理引號，再以 ` ; ` 串起來（與 A1 同樣的分隔）
+        if (-not $hitProc) {
+            $origNl = $Command -replace '(?:\\|`)\r?\n', ' '
+            $blankNl = Get-McpQuoteBlanked $origNl -NoNewlineCross
+            $hitProc = Test-McpProcRead -Blanked ($blankNl -replace '\r?\n', ' ; ') -Orig ($origNl -replace '\r?\n', ' ; ') -VerbRx $mcpVerbRx -NameRx $mcpNameRx -ReaderRx $mcpReaderRx
+        }
+        # (c) 殼包裹內的引號字串當成一條指令再判
+        $wrapRx = Get-GuardRx ('(?:(?<![\w-])-c|/c|/k|-command|\biex|\binvoke-expression)\s+("(?:[\\`].|[^"\\`])*"|' + "'(?:''|[^'])*')")
+        foreach ($wm in $wrapRx.Matches($cmd)) { $inner = $wm.Groups[1].Value; $inner = $inner.Substring(1, $inner.Length - 2); if (Test-McpProcRead -Blanked (Get-McpQuoteBlanked $inner) -Orig $inner -VerbRx $mcpVerbRx -NameRx $mcpNameRx -ReaderRx $mcpReaderRx) { $hitWrap = $true; break } }   # [mut:mcpcfg-wrap]
+    } catch { $hitProc = 'timeout' }
+    $hit = $false; foreach ($hv in @($hitRx, $hitProc, $hitWrap)) { if ($hv) { $hit = $hv; break } }   # [mut:mcpcfg-rule]
+    if ($hit) {
+        return @{ decision = 'ask'; why = (Get-GuardRxWhy $hit '讀取或搜尋 MCP 設定檔（claude_desktop_config.json／.claude.json／.mcp.json；mcpServers 的 env 常含明文 token，輸出恐外流）') }
+    }
     $hit = Test-GuardRx $cmd '\bprintenv\b|(get-childitem|gci|ls|dir)\s+env:|\benv\s*$'
     if ($hit) {
         return @{ decision = 'ask'; why = (Get-GuardRxWhy $hit '傾印全部環境變數（可能含 token／金鑰）') }
@@ -1760,7 +1878,8 @@ function Get-GuardVerdictSingleCore {
     # A3（2026-07-11）：讀機密 × 送網路 組合 → ASK（精確 curl 上傳已在 DENY 段；此處補
     # scp/rsync/python/node/--post-file/http.server 等非 curl 管道。排除 curl/wget 下載目標
     # `-o/-O/--output/>` 免誤殺「下載存成 .pem/.key」）。heuristic 故用 ASK 不用 DENY。
-    $a3secret   = '\.env\b|\.pem\b|(?<!\.pub)\.key\b|id_rsa|id_ed25519|credentials|\.pfx\b|secrets?\.(json|ya?ml)'
+    # 2026-12-03：補三個 MCP 設定檔（同上方「讀取或搜尋 MCP 設定檔」規則的理由）。
+    $a3secret   = '\.env\b|\.pem\b|(?<!\.pub)\.key\b|id_rsa|id_ed25519|credentials|\.pfx\b|secrets?\.(json|ya?ml)|claude_desktop_config|(?<![\w-])\.(?:claude|mcp)\.json(?![a-z0-9])'   # [mut:a3-mcpcfg]
     $a3send     = '\b(scp|rsync|nc|ncat|telnet)\b|--post-file|\bhttp\.server\b|-m\s+http\.server|\b(python[0-9.]*|node|php|ruby)\b[^;&|]*(requests|urllib|urlopen|http\b|fetch|socket|net/http)'
     $a3download = '\b(curl|wget)\b[^;&|]*(-o\b|-O\b|--output\b|>)'
     $hit = Test-GuardRx $cmd $a3secret

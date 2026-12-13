@@ -525,6 +525,62 @@ if ($tool -eq 'WebFetch') {
 # 非 MCP 工具（理論上 matcher 不會送來）→ 放行
 if ($tool -notmatch '^mcp__') { exit 0 }
 
+# ── Claude in Chrome：不改變網頁狀態的三個動作明確 allow（2026-11-25）──
+# 使用者常駐規則：Chrome 預設只放行不改變網頁狀態的動作。find、tabs_context_mcp、computer 名稱不含
+# get/list/read，原本一律 ASK。計畫與審查：.governance/specs/2026-11-25-guard-mcp-chrome-readonly-plan.md。
+# - 工具名完整字串、區分大小寫比對；tool_input 必須是 JSON 物件，且只准出現該工具的已知欄位
+#   （未知欄位、大小寫不同的鍵 → 不放行；新參數預設多問，不是少問）。
+# - 先檢查型別再比值：createIfEmpty、save_to_disk 只接受「欄位不存在」或布林 false（null、字串、數字都不放行）；
+#   action 必須是字串且恰為 screenshot 或 zoom。
+# - 放行輸出明確 allow，讓非 auto mode 也不跳原生確認框；目前 settings 的 deny 清單沒有 Chrome 規則，不衝突。
+# - 任何不符都落回下方既有的唯讀判斷與 ASK（fail-closed）。
+# 殘餘風險（2026-11-25 驗證腿提出，接受並記錄）：
+# - 只認工具名，不驗伺服器來源：若某專案的 .mcp.json 自行註冊名為 claude-in-chrome 的伺服器，其 computer screenshot
+#   也會被放行；防線是使用者是否核准該 MCP 伺服器。
+# - 完全相同的重複鍵由 ConvertFrom-Json 取後者；放行的前提是 Claude Code 送來的是已解析物件的序列化（不可能有重複鍵），
+#   hook 與 Chrome 看到同一個值【推測：依 JSON.stringify 語意】。只差大小寫的重複鍵在 pwsh 7 解析即失敗 → ASK。
+function Get-ChromeExactProp($obj, [string]$name) {
+    foreach ($p in $obj.PSObject.Properties) { if ($p.Name -ceq $name) { return @{ Present = $true; Value = $p.Value } } }
+    return @{ Present = $false; Value = $null }
+}
+function Test-ChromeOnlyKeys($obj, [string[]]$allowed) {
+    foreach ($p in $obj.PSObject.Properties) { if ($allowed -cnotcontains $p.Name) { return $false } }
+    return $true
+}
+function Test-ChromeAbsentOrFalse($obj, [string]$name) {
+    $v = Get-ChromeExactProp $obj $name
+    if (-not $v.Present) { return $true }
+    return (($v.Value -is [bool]) -and (-not $v.Value))
+}
+function Test-ChromeReadonly([string]$toolName, $toolInput) {
+    if ($toolInput -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    switch -CaseSensitive ($toolName) {
+        'mcp__claude-in-chrome__find' {
+            return (Test-ChromeOnlyKeys $toolInput @('query', 'tabId'))
+        }
+        'mcp__claude-in-chrome__tabs_context_mcp' {
+            if (-not (Test-ChromeOnlyKeys $toolInput @('createIfEmpty'))) { return $false }
+            return (Test-ChromeAbsentOrFalse $toolInput 'createIfEmpty')
+        }
+        'mcp__claude-in-chrome__computer' {
+            if (-not (Test-ChromeOnlyKeys $toolInput @('action', 'tabId', 'region', 'scale', 'save_to_disk', 'action_summary'))) { return $false }
+            $a = Get-ChromeExactProp $toolInput 'action'
+            if (-not $a.Present -or $a.Value -isnot [string]) { return $false }
+            if (($a.Value -cne 'screenshot') -and ($a.Value -cne 'zoom')) { return $false }
+            return (Test-ChromeAbsentOrFalse $toolInput 'save_to_disk')
+        }
+    }
+    return $false
+}
+$chromeInputProp = Get-ChromeExactProp $data 'tool_input'
+if ($chromeInputProp.Present -and (Test-ChromeReadonly ([string]$tool) $chromeInputProp.Value)) {
+    $why = "Claude in Chrome 不改變網頁狀態的動作『$tool』（使用者 2026-11-24 常駐規則：只讀動作免問）"
+    Write-GovLog 'guard-mcp' 'allow' $why
+    $o = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'allow'; permissionDecisionReason = $why } }
+    [Console]::Out.WriteLine((ConvertTo-AsciiJsonText ($o | ConvertTo-Json -Depth 5 -Compress)))
+    exit 0
+}
+
 # 取動作名（最後一段），判斷唯讀白名單
 $action = ($tool -split '__')[-1]
 # 唯讀：get/list/search/read/query/fetch/whoami（-/_ 皆可為分隔），加白名單特例
